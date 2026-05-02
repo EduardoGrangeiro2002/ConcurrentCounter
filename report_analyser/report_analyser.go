@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const defaultShardCount = 256
+
 type DataExporter interface {
 	Analyse(content []byte)
 
@@ -85,12 +87,16 @@ type entry struct {
 	count uint64
 }
 
+type shard struct {
+	mu     sync.Mutex
+	report map[uint64][]entry
+}
+
 type Exporter struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu     sync.Mutex
-	report map[uint64][]entry
+	shards []shard
 
 	closed bool
 
@@ -113,15 +119,17 @@ func hashBytes(code []byte) uint64 {
 func (e *Exporter) incrementer(code []byte) {
 	hash := hashBytes(code)
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	shard := &e.shards[hash&uint64(defaultShardCount-1)]
 
-	entries := e.report[hash]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	entries := shard.report[hash]
 
 	for i := range entries {
 		if bytes.Equal(entries[i].code, code) {
 			entries[i].count++
-			e.report[hash] = entries
+			shard.report[hash] = entries
 			return
 		}
 	}
@@ -133,7 +141,7 @@ func (e *Exporter) incrementer(code []byte) {
 		count: 1,
 	})
 
-	e.report[hash] = entries
+	shard.report[hash] = entries
 }
 
 func (e *Exporter) Analyse(content []byte) {
@@ -160,15 +168,16 @@ func (e *Exporter) Analyse(content []byte) {
 }
 
 func (e *Exporter) GetCurrentCounts() map[string]uint64 {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	snapshot := make(map[string]uint64)
 
-	snapshot := make(map[string]uint64, len(e.report))
-
-	for _, entries := range e.report {
-		for _, entry := range entries {
-			snapshot[string(entry.code)] = entry.count
+	for i := range e.shards {
+		e.shards[i].mu.Lock()
+		for _, entries := range e.shards[i].report {
+			for _, entry := range entries {
+				snapshot[string(entry.code)] = entry.count
+			}
 		}
+		e.shards[i].mu.Unlock()
 	}
 
 	return snapshot
@@ -242,9 +251,14 @@ func (e *Exporter) Shutdown(ctx context.Context) error {
 
 func New() *Exporter {
 	ctx, cancel := context.WithCancel(context.Background())
+	shards := make([]shard, defaultShardCount)
+
+	for i := range shards {
+		shards[i].report = make(map[uint64][]entry)
+	}
 
 	return &Exporter{
-		report: make(map[uint64][]entry),
+		shards: shards,
 		ctx:    ctx,
 		cancel: cancel,
 	}
