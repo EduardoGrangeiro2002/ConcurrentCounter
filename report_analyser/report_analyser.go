@@ -104,6 +104,8 @@ type Exporter struct {
 	subscribers   []*subscriber
 }
 
+var _ DataExporter = (*Exporter)(nil)
+
 type subscriber struct {
 	writer io.WriteCloser
 	once   sync.Once

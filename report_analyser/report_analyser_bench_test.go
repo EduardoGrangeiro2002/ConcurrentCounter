@@ -3,6 +3,8 @@ package report_analyser
 import (
 	"encoding/json"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -62,6 +64,39 @@ func BenchmarkAnalyseParallel(b *testing.B) {
 			exporter.Analyse(content)
 		}
 	})
+}
+
+func BenchmarkAnalyse100Goroutines(b *testing.B) {
+	const goroutines = 100
+
+	exporter := New()
+	content := []byte("abc\nxyz\n123\n456\n789")
+
+	exporter.Analyse(content)
+
+	var ops uint64
+	var wg sync.WaitGroup
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			for {
+				next := int(atomic.AddUint64(&ops, 1))
+				if next > b.N {
+					return
+				}
+
+				exporter.Analyse(content)
+			}
+		}()
+	}
+
+	wg.Wait()
 }
 
 func BenchmarkAnalyseKnownCodes(b *testing.B) {

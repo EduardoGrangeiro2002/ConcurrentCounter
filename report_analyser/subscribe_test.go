@@ -15,6 +15,7 @@ type recordingWriteCloser struct {
 	mu         sync.Mutex
 	writes     [][]byte
 	attempts   int
+	closes     int
 	closed     bool
 	writeErr   error
 	closeErr   error
@@ -54,6 +55,7 @@ func (w *recordingWriteCloser) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	w.closes++
 	w.closed = true
 	return w.closeErr
 }
@@ -77,6 +79,13 @@ func (w *recordingWriteCloser) isClosed() bool {
 	defer w.mu.Unlock()
 
 	return w.closed
+}
+
+func (w *recordingWriteCloser) closeCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return w.closes
 }
 
 func (w *recordingWriteCloser) lastWrite() []byte {
@@ -193,6 +202,19 @@ func TestSubscriberWriterError(t *testing.T) {
 	}
 }
 
+func TestSubscribeInvalidIntervals(t *testing.T) {
+	exporter := New()
+	defer shutdownExporter(t, exporter)
+
+	if err := exporter.Subscribe(newRecordingWriteCloser(), 0); err == nil {
+		t.Fatal("expected Subscribe with zero interval to return error")
+	}
+
+	if err := exporter.Subscribe(newRecordingWriteCloser(), -time.Second); err == nil {
+		t.Fatal("expected Subscribe with negative interval to return error")
+	}
+}
+
 func TestShutdownStopsSubscribers(t *testing.T) {
 	exporter := New()
 
@@ -220,6 +242,31 @@ func TestShutdownStopsSubscribers(t *testing.T) {
 	}
 }
 
+func TestShutdownCanBeCalledMultipleTimes(t *testing.T) {
+	exporter := New()
+
+	writer := newRecordingWriteCloser()
+	if err := exporter.Subscribe(writer, 5*time.Millisecond); err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+
+	waitForWriteAttempt(t, writer)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if err := exporter.Shutdown(ctx); err != nil {
+		t.Fatalf("first Shutdown returned error: %v", err)
+	}
+	if err := exporter.Shutdown(ctx); err != nil {
+		t.Fatalf("second Shutdown returned error: %v", err)
+	}
+
+	if writer.closeCount() != 1 {
+		t.Fatalf("expected writer to be closed once, got %d", writer.closeCount())
+	}
+}
+
 func TestSubscribeAfterShutdown(t *testing.T) {
 	exporter := New()
 	shutdownExporter(t, exporter)
@@ -227,5 +274,63 @@ func TestSubscribeAfterShutdown(t *testing.T) {
 	writer := newRecordingWriteCloser()
 	if err := exporter.Subscribe(writer, time.Second); err == nil {
 		t.Fatal("expected Subscribe after Shutdown to return error")
+	}
+}
+
+func TestSubscribeConcurrentWithShutdown(t *testing.T) {
+	exporter := New()
+
+	start := make(chan struct{})
+
+	var wg sync.WaitGroup
+	var successMu sync.Mutex
+	successfulWriters := make([]*recordingWriteCloser, 0, 64)
+
+	for i := 0; i < 64; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			<-start
+
+			writer := newRecordingWriteCloser()
+			err := exporter.Subscribe(writer, 50*time.Millisecond)
+			if err != nil {
+				return
+			}
+
+			successMu.Lock()
+			successfulWriters = append(successfulWriters, writer)
+			successMu.Unlock()
+		}()
+	}
+
+	shutdownDone := make(chan error, 1)
+	close(start)
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+
+		shutdownDone <- exporter.Shutdown(ctx)
+	}()
+
+	wg.Wait()
+
+	if err := <-shutdownDone; err != nil {
+		t.Fatalf("Shutdown returned error: %v", err)
+	}
+
+	successMu.Lock()
+	defer successMu.Unlock()
+
+	for i, writer := range successfulWriters {
+		if writer.closeCount() != 1 {
+			t.Fatalf("expected successful writer %d to be closed once, got %d", i, writer.closeCount())
+		}
+	}
+
+	if err := exporter.Subscribe(newRecordingWriteCloser(), time.Second); err == nil {
+		t.Fatal("expected Subscribe after concurrent Shutdown to return error")
 	}
 }
