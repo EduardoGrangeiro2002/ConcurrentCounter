@@ -22,6 +22,42 @@ type recordingWriteCloser struct {
 	attemptsCh chan struct{}
 }
 
+type blockingWriteCloser struct {
+	started chan struct{}
+	release chan struct{}
+
+	once sync.Once
+}
+
+func newBlockingWriteCloser() *blockingWriteCloser {
+	return &blockingWriteCloser{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (w *blockingWriteCloser) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.started)
+	})
+
+	<-w.release
+
+	return len(p), nil
+}
+
+func (w *blockingWriteCloser) Close() error {
+	w.once.Do(func() {
+		close(w.started)
+	})
+
+	return nil
+}
+
+func (w *blockingWriteCloser) releaseWrite() {
+	close(w.release)
+}
+
 func newRecordingWriteCloser() *recordingWriteCloser {
 	return &recordingWriteCloser{
 		attemptsCh: make(chan struct{}, 64),
@@ -200,6 +236,37 @@ func TestSubscriberWriterError(t *testing.T) {
 	if writer.attemptCount() != attemptsAfterError {
 		t.Fatal("expected subscriber job to stop after writer error")
 	}
+}
+
+func TestSlowSubscriberDoesNotBlockOtherSubscribers(t *testing.T) {
+	exporter := New()
+	defer shutdownExporter(t, exporter)
+
+	exporter.Analyse([]byte("abc\nxyz"))
+
+	slowWriter := newBlockingWriteCloser()
+	fastWriter := newRecordingWriteCloser()
+
+	if err := exporter.Subscribe(slowWriter, 5*time.Millisecond); err != nil {
+		t.Fatalf("Subscribe slow writer returned error: %v", err)
+	}
+	if err := exporter.Subscribe(fastWriter, 5*time.Millisecond); err != nil {
+		t.Fatalf("Subscribe fast writer returned error: %v", err)
+	}
+
+	select {
+	case <-slowWriter.started:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for slow subscriber to start writing")
+	}
+
+	waitForWriteAttempt(t, fastWriter)
+
+	if fastWriter.writeCount() == 0 {
+		t.Fatal("expected fast subscriber to receive a report while slow subscriber is blocked")
+	}
+
+	slowWriter.releaseWrite()
 }
 
 func TestSubscribeInvalidIntervals(t *testing.T) {
