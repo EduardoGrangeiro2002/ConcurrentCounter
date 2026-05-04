@@ -11,7 +11,10 @@ import (
 	"time"
 )
 
-const defaultShardCount = 256
+const (
+	defaultShardCount = 256
+	maxCodeLength     = 256
+)
 
 type DataExporter interface {
 	Analyse(content []byte)
@@ -118,6 +121,10 @@ func hashBytes(code []byte) uint64 {
 	return h.Sum64()
 }
 
+func isValidCode(code []byte) bool {
+	return len(code) > 0 && len(code) <= maxCodeLength
+}
+
 func (e *Exporter) incrementer(code []byte) {
 	hash := hashBytes(code)
 
@@ -158,13 +165,13 @@ func (e *Exporter) Analyse(content []byte) {
 			continue
 		}
 
-		if i > start {
+		if isValidCode(content[start:i]) {
 			e.incrementer(content[start:i])
 		}
 		start = i + 1
 	}
 
-	if start < len(content) {
+	if isValidCode(content[start:]) {
 		e.incrementer(content[start:])
 	}
 }

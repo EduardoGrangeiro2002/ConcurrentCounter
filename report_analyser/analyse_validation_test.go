@@ -1,6 +1,9 @@
 package report_analyser
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 func TestAnalyseWithoutTrailingNewline(t *testing.T) {
 	exporter := New()
@@ -59,6 +62,35 @@ func TestAnalyseCorruptedInput(t *testing.T) {
 	counts := exporter.GetCurrentCounts()
 	if counts["abc"] != 1 {
 		t.Fatalf("expected abc=1, got %d", counts["abc"])
+	}
+	if counts["xyz"] != 1 {
+		t.Fatalf("expected xyz=1, got %d", counts["xyz"])
+	}
+}
+
+func TestAnalyseSkipsCodesLongerThanMaxLength(t *testing.T) {
+	exporter := New()
+
+	validMaxCode := bytes.Repeat([]byte("b"), maxCodeLength)
+	tooLongCode := bytes.Repeat([]byte("a"), maxCodeLength+1)
+
+	content := []byte("abc\n")
+	content = append(content, validMaxCode...)
+	content = append(content, '\n')
+	content = append(content, tooLongCode...)
+	content = append(content, []byte("\nxyz")...)
+
+	exporter.Analyse(content)
+
+	counts := exporter.GetCurrentCounts()
+	if counts["abc"] != 1 {
+		t.Fatalf("expected abc=1, got %d", counts["abc"])
+	}
+	if counts[string(validMaxCode)] != 1 {
+		t.Fatalf("expected max length code to be counted, got %d", counts[string(validMaxCode)])
+	}
+	if _, ok := counts[string(tooLongCode)]; ok {
+		t.Fatal("expected code longer than max length to be skipped")
 	}
 	if counts["xyz"] != 1 {
 		t.Fatalf("expected xyz=1, got %d", counts["xyz"])
